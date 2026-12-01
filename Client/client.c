@@ -106,7 +106,7 @@ int main(int argc, char *argv[]) {
     int sockfd;
     struct sockaddr_in serv_addr;
     char input_cmd[BUFFER_SIZE];
-    const char *host = "127.0.0.1";
+    const char *host = "172.19.122.231";
     int port = DEFAULT_PORT;
 
     if (argc > 1) host = argv[1];

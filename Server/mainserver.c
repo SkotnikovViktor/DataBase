@@ -1,5 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
-
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -11,159 +9,203 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+
+
 #define PORT 6767
-#define BUF_SZ 4096
-#define LINE_SZ 2048
-#define NAME_SZ 128
+#define BUF_SIZE 4096
+#define LINE_SIZE 2048
+#define NAME_SIZE 128
+
+
+
+typedef struct { 
+    long key; // Номер записи в базе
+    off_t off; // Смещение в байтах относительно начала файла
+    int active; // Статус записи активна\удалена или пуста
+} StruIndex; // Структура индексной таблицы
+
+
+
+
 
 typedef struct {
-    long key;
-    off_t offset;
-    int active;
-} Entry;
+    int fd; // Файловый дескриптор отркытого текстого файла БД
+    int open; // флаг состояние открыта или нет
+    char name[NAME_SIZE]; // имя текущей базы данных 
+    StruIndex *recs; // указатель на динамический массив записей индекса в куче
+    size_t count_d; 
+    size_t cap; // выделенная вместоимсть, когда count_d достигает cap проихсодит увеличение через realloc
+} DB; // Структура описывающая состояние базы данных в оперативной памяти
 
-typedef struct {
-    int fd;
-    int is_open;
-    char name[NAME_SZ];
-    Entry *idx;
-    size_t count;
-    size_t cap;
-} DB;
 
-static char *skip_ws(char *s) {
-    while (*s && isspace((unsigned char)*s)) {
-        s++;
+
+
+char *delete_space(char *s) { // Функция для удаления пробелов спереди и сзади, возвращает указатель на начало обработанной строки
+    
+    while (*s && isspace((unsigned char)*s)) { // Первая проверка нужна для того чтобы не выйти за граница, а вторая что пробел
+        s++; // сдвигаем
     }
+
+
+    size_t n = strlen(s); // перерасчёт длины строки после первого цикла
+    while (n > 0 && isspace((unsigned char)s[n - 1])) { // пока длина строки больше нуля И конец является пробелом
+        s[--n] = '\0'; // вместо найденного пробела ставим нуль терминатор 
+    }
+
     return s;
 }
 
-static char *trim_ws(char *s) {
-    s = skip_ws(s);
-    size_t n = strlen(s);
-    while (n > 0 && isspace((unsigned char)s[n - 1])) {
-        s[--n] = '\0';
-    }
-    return s;
-}
 
-static int is_blank(const char *s) {
-    for (size_t i = 0; s[i]; i++) {
-        if (!isspace((unsigned char)s[i])) {
+
+
+int check_on_empty(const char *s) { // проверка явялется ли строка пустой или нет
+    for (; *s; s++) { // цикл работает пока не будет равен \0 
+        if (!isspace((unsigned char)*s)) { // если встречается хотя бы один не пробельный символ то строка не псутая 
             return 0;
         }
     }
+
     return 1;
+
 }
 
-static int valid_name(const char *s) {
-    if (!s || !*s || strlen(s) >= NAME_SZ) {
+
+
+
+int valid_name(const char *s) { // проверяет подохит ли s для имени Бд
+    
+    if (!s || !*s) { // не подходит если передан нулевой указатель или пустая строка или длина строки больше чем задано
         return 0;
     }
-    for (size_t i = 0; s[i]; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (!(isalnum(c) || c == '_')) {
+
+
+    for (size_t i = 0; s[i]; i++) { // пробегаем по строке
+
+        unsigned char c = (unsigned char)s[i]; 
+        if (!isalnum(c) && c != '_') { // isalnum проверяет латинские буквы или нет И символ не равен нижнему подчеркиванию
             return 0;
         }
     }
+
     return 1;
+
+
 }
 
-static int parse_pos_long(const char *s, long *out) {
-    char *p = skip_ws((char *)s);
-    if (!*p) {
+
+
+
+
+
+int integer_or_not(const char *s, long *out) { // функция проверяет что в строке находится положительное число принимает строку s и указатель out
+
+    while (*s && isspace((unsigned char)*s)) { // проверка не до шли ли мы до конца строки и пропускаем пробельные символы
+        s++;
+
+
+    }
+
+    if (!*s) { // проверка на то пустая ли строчка, истино если *s равно \0
         return -1;
     }
 
-    errno = 0;
-    char *end = NULL;
-    long v = strtol(p, &end, 10);
-    end = skip_ws(end);
 
-    if (errno || end == p || v <= 0 || *end) {
+    errno = 0; // сбрасываем глобальну переменную ошибок
+    char *end; // создаём указатель для записи остановки strtol
+    long v = strtol(s, &end, 10); // s- откуда читаем, end - адрес указателя кудда функция запишет позицию остановки
+
+    while (*end && isspace((unsigned char)*end)) { // Проверяем есть ли пробелы
+        end++;
+    }
+
+
+    if (errno != 0 || end == s || v <= 0 || *end != '\0') { // проверка произошла ли ошибка в errno, end = s не продвинулся значит не число, v<=0 значит число меньше нуля или равно
+        // *end!=\0 после числа остались какие то другие нечисловые символы
         return -1;
     }
 
-    *out = v;
+    *out = v; // Сохраняем число
     return 0;
 }
 
-static int write_all(int fd, const void *b, size_t n) {
-    const char *p = (const char *)b;
-    while (n > 0) {
-        ssize_t w = write(fd, p, n);
+
+
+
+int write_all(int fd, void *buf, size_t len) { // функция гарантирует что все байты из буфера будут записаны в файлвый дескриптор 
+    char *p = (char *)buf; // приводим void к char чтобы сдвигать 
+
+    while (len > 0) {  
+
+        ssize_t w = write(fd, p, len); // запись через системеый вызов 
+
         if (w < 0) {
+
+
             if (errno == EINTR) {
                 continue;
             }
+
             return -1;
+
         }
+        
         p += w;
-        n -= (size_t)w;
+        len -= (size_t)w;
     }
     return 0;
 }
 
-static int reply(int fd, const char *msg) {
-    char b[LINE_SZ + 64];
+
+
+static int send_msg(int fd, const char *msg) {
+    char b[LINE_SIZE + 64];
     int n = snprintf(b, sizeof(b), "%s\n", msg);
-    if (n < 0 || write_all(fd, b, (size_t)n) != 0) {
-        return -1;
-    }
-    return 0;
+    if (n < 0) return -1;
+    return write_all(fd, b, (size_t)n);
 }
 
-static Entry *idx_find(DB *db, long key) {
-    for (size_t i = 0; i < db->count; i++) {
-        if (db->idx[i].key == key) {
-            return &db->idx[i];
-        }
+static StruIndex *find_rec(DB *db, long key) {
+    for (size_t i = 0; i < db->count_d; i++) {
+        if (db->recs[i].key == key) return &db->recs[i];
     }
     return NULL;
 }
 
-static int idx_set(DB *db, long key, off_t off, int active) {
-    Entry *e = idx_find(db, key);
-    if (e) {
-        e->offset = off;
-        e->active = active;
+static int set_rec(DB *db, long key, off_t off, int active) {
+    StruIndex *r = find_rec(db, key);
+    if (r) {
+        r->off = off;
+        r->active = active;
         return 0;
     }
 
-    if (db->count == db->cap) {
-        size_t nc = db->cap ? db->cap * 2 : 32;
-        Entry *p = (Entry *)realloc(db->idx, nc * sizeof(Entry));
-        if (!p) {
-            return -1;
-        }
-        db->idx = p;
-        db->cap = nc;
+    if (db->count_d == db->cap) {
+        size_t cap = db->cap ? db->cap * 2 : 32;
+        StruIndex *p = realloc(db->recs, cap * sizeof(StruIndex));
+        if (!p) return -1;
+        db->recs = p;
+        db->cap = cap;
     }
 
-    db->idx[db->count++] = (Entry){key, off, active};
+    db->recs[db->count_d++] = (StruIndex){key, off, active ? 1 : 0};
     return 0;
 }
 
-static int save_file(DB *db) {
+/* Переписываем заголовок-индекс в начале файла и сдвигаем смещения данных */
+static int sync_file(DB *db) {
     off_t end = lseek(db->fd, 0, SEEK_END);
-    if (end < 0) {
-        return -1;
-    }
+    if (end < 0) return -1;
 
     off_t min_off = end;
-    for (size_t i = 0; i < db->count; i++) {
-        if (db->idx[i].offset < min_off) {
-            min_off = db->idx[i].offset;
-        }
+    for (size_t i = 0; i < db->count_d; i++) {
+        if (db->recs[i].off < min_off) min_off = db->recs[i].off;
     }
 
     size_t dsz = (end > min_off) ? (size_t)(end - min_off) : 0;
-    char *data = dsz ? (char *)malloc(dsz) : NULL;
-    if (dsz && !data) {
-        return -1;
-    }
-
-    if (dsz) {
+    char *data = NULL;
+    if (dsz > 0) {
+        data = malloc(dsz);
+        if (!data) return -1;
         if (lseek(db->fd, min_off, SEEK_SET) < 0) {
             free(data);
             return -1;
@@ -172,126 +214,91 @@ static int save_file(DB *db) {
         while (got < dsz) {
             ssize_t r = read(db->fd, data + got, dsz - got);
             if (r < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
+                if (errno == EINTR) continue;
                 free(data);
                 return -1;
             }
-            if (!r) {
-                break;
-            }
+            if (r == 0) break;
             got += (size_t)r;
         }
         dsz = got;
     }
 
-    size_t ilen = 0;
-    char *ibuf = (char *)malloc(db->count * 64 + 32);
-    if (!ibuf) {
+    char *hdr = malloc(db->count_d * 64 + 32);
+    if (!hdr) {
         free(data);
         return -1;
     }
 
-    for (size_t i = 0; i < db->count; i++) {
-        ilen += (size_t)snprintf(
-            ibuf + ilen,
-            64,
-            "%ld:%lld:%d\n",
-            db->idx[i].key,
-            (long long)db->idx[i].offset,
-            db->idx[i].active
-        );
+    size_t hlen = 0;
+    for (size_t i = 0; i < db->count_d; i++) {
+        hlen += (size_t)snprintf(hdr + hlen, 64, "%ld:%lld:%d\n",
+                                db->recs[i].key, (long long)db->recs[i].off, db->recs[i].active);
     }
-    ilen += (size_t)snprintf(ibuf + ilen, 16, "---\n");
+    hlen += (size_t)snprintf(hdr + hlen, 16, "---\n");
 
-    off_t delta = (off_t)ilen - min_off;
-    for (size_t i = 0; i < db->count; i++) {
-        db->idx[i].offset += delta;
+    off_t delta = (off_t)hlen - min_off;
+    for (size_t i = 0; i < db->count_d; i++) {
+        db->recs[i].off += delta;
     }
 
-    ilen = 0;
-    for (size_t i = 0; i < db->count; i++) {
-        ilen += (size_t)snprintf(
-            ibuf + ilen,
-            64,
-            "%ld:%lld:%d\n",
-            db->idx[i].key,
-            (long long)db->idx[i].offset,
-            db->idx[i].active
-        );
+    hlen = 0;
+    for (size_t i = 0; i < db->count_d; i++) {
+        hlen += (size_t)snprintf(hdr + hlen, 64, "%ld:%lld:%d\n",
+                                db->recs[i].key, (long long)db->recs[i].off, db->recs[i].active);
     }
-    ilen += (size_t)snprintf(ibuf + ilen, 16, "---\n");
+    hlen += (size_t)snprintf(hdr + hlen, 16, "---\n");
 
     int ok = (lseek(db->fd, 0, SEEK_SET) == 0 &&
               ftruncate(db->fd, 0) == 0 &&
-              write_all(db->fd, ibuf, ilen) == 0 &&
-              (!dsz || write_all(db->fd, data, dsz) == 0));
+              write_all(db->fd, hdr, hlen) == 0 &&
+              (dsz == 0 || write_all(db->fd, data, dsz) == 0));
 
-    free(ibuf);
+    free(hdr);
     free(data);
     return ok ? 0 : -1;
 }
 
 static int read_line_at(int fd, off_t off, char *out, size_t sz) {
-    if (lseek(fd, off, SEEK_SET) < 0) {
-        return -1;
-    }
+    if (lseek(fd, off, SEEK_SET) < 0) return -1;
 
     size_t i = 0;
     while (i + 1 < sz) {
         char c;
         ssize_t r = read(fd, &c, 1);
         if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+            if (errno == EINTR) continue;
             return -1;
         }
-        if (r <= 0 || c == '\n') {
-            break;
-        }
+        if (r == 0 || c == '\n') break;
         out[i++] = c;
     }
-
-    if (i > 0 && out[i - 1] == '\r') {
-        i--;
-    }
+    if (i > 0 && out[i - 1] == '\r') i--;
     out[i] = '\0';
     return 0;
 }
 
-static int load_index_syscalls(DB *db) {
+static int load_hdr(DB *db) {
     off_t end = lseek(db->fd, 0, SEEK_END);
-    if (end < 0) {
-        return -1;
-    }
-    if (end == 0) {
-        return save_file(db);
-    }
-    if (lseek(db->fd, 0, SEEK_SET) < 0) {
-        return -1;
-    }
+    if (end < 0) return -1;
+    if (end == 0) return sync_file(db);
+    if (lseek(db->fd, 0, SEEK_SET) < 0) return -1;
 
-    char line[LINE_SZ];
-    size_t idx = 0;
+    char line[LINE_SIZE];
+    size_t len = 0;
     int sep = 0;
 
     while (1) {
         char c;
         ssize_t r = read(db->fd, &c, 1);
         if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+            if (errno == EINTR) continue;
             return -1;
         }
         if (r == 0 || c == '\n') {
-            line[idx] = '\0';
-            if (idx > 0 && line[idx - 1] == '\r') {
-                line[--idx] = '\0';
-            }
-            char *t = trim_ws(line);
+            line[len] = '\0';
+            if (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
+            char *t = delete_space(line);
             if (strcmp(t, "---") == 0) {
                 sep = 1;
                 break;
@@ -300,397 +307,327 @@ static int load_index_syscalls(DB *db) {
             long long o;
             int a;
             if (*t && sscanf(t, "%ld:%lld:%d", &k, &o, &a) == 3) {
-                idx_set(db, k, (off_t)o, a ? 1 : 0);
+                set_rec(db, k, (off_t)o, a);
             }
-            idx = 0;
-            if (r == 0) {
-                break;
-            }
-        } else if (idx + 1 < sizeof(line)) {
-            line[idx++] = c;
+            len = 0;
+            if (r == 0) break;
+        } else if (len + 1 < sizeof(line)) {
+            line[len++] = c;
         }
     }
-
     return sep ? 0 : -1;
 }
 
-static int open_db(DB *db, const char *name, int create_only, char *err, size_t esz) {
+static int open_db(DB *db, const char *name, int excl, char *err, size_t esz) {
     if (!valid_name(name)) {
         snprintf(err, esz, "ERR Некорректное имя БД");
         return -1;
     }
 
-    char path[NAME_SZ + 8];
+    char path[NAME_SIZE + 8];
     snprintf(path, sizeof(path), "%s.txt", name);
 
-    int flags = create_only ? (O_RDWR | O_CREAT | O_EXCL) : O_RDWR;
+    int flags = excl ? (O_RDWR | O_CREAT | O_EXCL) : O_RDWR;
     int fd = open(path, flags, 0644);
     if (fd < 0) {
         snprintf(err, esz, "ERR %s", strerror(errno));
         return -1;
     }
 
-    if (db->fd >= 0) {
-        close(db->fd);
-    }
-    free(db->idx);
+    if (db->fd >= 0) close(db->fd);
+    free(db->recs);
     memset(db, 0, sizeof(*db));
+
     db->fd = fd;
-    db->is_open = 1;
+    db->open = 1;
     snprintf(db->name, sizeof(db->name), "%s", name);
 
-    if (load_index_syscalls(db) != 0) {
+    if (load_hdr(db) != 0) {
         close(db->fd);
         db->fd = -1;
-        db->is_open = 0;
+        db->open = 0;
         snprintf(err, esz, "ERR Ошибка чтения файла БД");
         return -1;
     }
-
     return 0;
 }
 
 static int parse_vals(const char *s, char *out, size_t sz, char **tail) {
-    const char *p = skip_ws((char *)s);
-    if (*p++ != '(') {
-        return -1;
-    }
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s++ != '(') return -1;
 
-    const char *cp = strchr(p, ')');
-    if (!cp || (size_t)(cp - p) >= LINE_SZ) {
-        return -1;
-    }
+    const char *rparen = strchr(s, ')');
+    if (!rparen || (size_t)(rparen - s) >= LINE_SIZE) return -1;
 
-    char tmp[LINE_SZ];
-    memcpy(tmp, p, (size_t)(cp - p));
-    tmp[cp - p] = '\0';
+    char tmp[LINE_SIZE];
+    size_t tlen = (size_t)(rparen - s);
+    memcpy(tmp, s, tlen);
+    tmp[tlen] = '\0';
+
     out[0] = '\0';
-
-    int cnt = 0;
-    for (char *cur = tmp; ; ) {
+    int first = 1;
+    for (char *cur = tmp;;) {
         char *sc = strchr(cur, ';');
-        if (sc) {
-            *sc = '\0';
-        }
-        char *f = trim_ws(cur);
-        if (!*f) {
-            return -1;
-        }
-        if (cnt++ > 0 && strlen(out) + 1 < sz) {
-            strcat(out, ";");
-        }
-        if (strlen(out) + strlen(f) >= sz) {
-            return -1;
-        }
+        if (sc) *sc = '\0';
+        char *f = delete_space(cur);
+        if (!*f) return -1;
+
+        if (strlen(out) + strlen(f) + (first ? 0 : 1) >= sz) return -1;
+        if (!first) strcat(out, ";");
         strcat(out, f);
-        if (!sc) {
-            break;
-        }
+        first = 0;
+
+        if (!sc) break;
         cur = sc + 1;
     }
 
-    *tail = (char *)(cp + 1);
+    *tail = (char *)(rparen + 1);
     return 0;
 }
 
-static int append_rec(DB *db, const char *val, long *key_out) {
+static int append_rec(DB *db, const char *val, long *out_key) {
     off_t off = lseek(db->fd, 0, SEEK_END);
-    char b[LINE_SZ];
-    int n = snprintf(b, sizeof(b), "%s\n", val);
-    if (off < 0 || n < 0 || write_all(db->fd, b, (size_t)n) != 0) {
-        return -1;
-    }
+    char line[LINE_SIZE];
+    int n = snprintf(line, sizeof(line), "%s\n", val);
+    if (off < 0 || n < 0 || write_all(db->fd, line, (size_t)n) != 0) return -1;
 
-    long k = (long)(db->count + 1);
-    if (idx_set(db, k, off, is_blank(val) ? 0 : 1) != 0 || save_file(db) != 0) {
-        return -1;
-    }
+    long key = (long)(db->count_d + 1);
+    if (set_rec(db, key, off, check_on_empty(val) ? 0 : 1) != 0 || sync_file(db) != 0) return -1;
 
-    *key_out = k;
+    *out_key = key;
     return 0;
+}
+
+static int take_dbname(const char *start, const char *kw, char *out, size_t sz) {
+    if (!kw || kw <= start) return -1;
+    size_t len = (size_t)(kw - start);
+    if (len >= sz) return -1;
+    memcpy(out, start, len);
+    out[len] = '\0';
+    char *t = delete_space(out);
+    if (t != out) memmove(out, t, strlen(t) + 1);
+    return *out ? 0 : -1;
 }
 
 static int handle_cmd(DB *db, int cfd, char *raw) {
-    char *cmd = trim_ws(raw);
-    size_t l = strlen(cmd);
-    while (l > 0 && cmd[l - 1] == ';') {
-        cmd[--l] = '\0';
-        cmd = trim_ws(cmd);
-        l = strlen(cmd);
+    char *cmd = delete_space(raw);
+    while (*cmd) {
+        size_t n = strlen(cmd);
+        if (cmd[n - 1] != ';') break;
+        cmd[n - 1] = '\0';
+        cmd = delete_space(cmd);
     }
-
-    if (!*cmd) {
-        return 0;
-    }
+    if (!*cmd) return 0;
 
     char err[256];
     char ok[256];
 
     if (strncmp(cmd, "CREATE DB ", 10) == 0) {
-        if (open_db(db, trim_ws(cmd + 10), 1, err, sizeof(err)) != 0) {
-            return reply(cfd, err);
-        }
+        if (open_db(db, delete_space(cmd + 10), 1, err, sizeof(err)) != 0) return send_msg(cfd, err);
         snprintf(ok, sizeof(ok), "OK DB created and opened: %s", db->name);
-        return reply(cfd, ok);
+        return send_msg(cfd, ok);
     }
 
     if (strncmp(cmd, "OPEN ", 5) == 0) {
-        if (open_db(db, trim_ws(cmd + 5), 0, err, sizeof(err)) != 0) {
-            return reply(cfd, err);
-        }
-        snprintf(ok, sizeof(ok), "OK DB opened: %s (records=%zu)", db->name, db->count);
-        return reply(cfd, ok);
+        if (open_db(db, delete_space(cmd + 5), 0, err, sizeof(err)) != 0) return send_msg(cfd, err);
+        snprintf(ok, sizeof(ok), "OK DB opened: %s (records=%zu)", db->name, db->count_d);
+        return send_msg(cfd, ok);
     }
 
-    if (!db->is_open) {
-        return reply(cfd, "ERR Нет открытой БД");
-    }
+    if (!db->open) return send_msg(cfd, "ERR Нет открытой БД");
 
     if (strncmp(cmd, "SELECT", 6) == 0 && (!cmd[6] || isspace((unsigned char)cmd[6]))) {
-        char *arg = trim_ws(cmd + 6);
+        char *arg = delete_space(cmd + 6);
         if (strcmp(arg, "*") == 0) {
-            reply(cfd, "OK LIST BEGIN");
-            for (size_t i = 0; i < db->count; i++) {
-                if (db->idx[i].active) {
-                    char line[LINE_SZ];
-                    char out[LINE_SZ + 64];
-                    if (read_line_at(db->fd, db->idx[i].offset, line, sizeof(line)) == 0 && !is_blank(line)) {
-                        snprintf(out, sizeof(out), "%ld: %s", db->idx[i].key, trim_ws(line));
-                        reply(cfd, out);
-                    }
+            send_msg(cfd, "OK LIST BEGIN");
+            for (size_t i = 0; i < db->count_d; i++) {
+                if (!db->recs[i].active) continue;
+                char line[LINE_SIZE];
+                if (read_line_at(db->fd, db->recs[i].off, line, sizeof(line)) == 0 && !check_on_empty(line)) {
+                    char row[LINE_SIZE + 64];
+                    snprintf(row, sizeof(row), "%ld: %s", db->recs[i].key, delete_space(line));
+                    send_msg(cfd, row);
                 }
             }
-            return reply(cfd, "OK LIST END");
+            return send_msg(cfd, "OK LIST END");
         }
 
-        long k;
-        if (parse_pos_long(arg, &k) != 0) {
-            return reply(cfd, "ERR Некорректный SELECT");
+        long key;
+        if (integer_or_not(arg, &key) != 0) return send_msg(cfd, "ERR Некорректный SELECT");
+
+        StruIndex *r = find_rec(db, key);
+        char line[LINE_SIZE];
+        if (!r || !r->active || read_line_at(db->fd, r->off, line, sizeof(line)) != 0 || check_on_empty(line)) {
+            return send_msg(cfd, "ERR Запись не найдена");
         }
 
-        Entry *e = idx_find(db, k);
-        char line[LINE_SZ];
-        char out[LINE_SZ + 64];
-        if (!e || !e->active || read_line_at(db->fd, e->offset, line, sizeof(line)) != 0 || is_blank(line)) {
-            return reply(cfd, "ERR Запись не найдена");
-        }
-
-        snprintf(out, sizeof(out), "OK %ld: %s", e->key, trim_ws(line));
-        return reply(cfd, out);
+        snprintf(ok, sizeof(ok), "OK %ld: %s", r->key, delete_space(line));
+        return send_msg(cfd, ok);
     }
 
     if (strncmp(cmd, "INSERTBACK INTO ", 16) == 0) {
-        char *p = skip_ws(cmd + 16);
+        char *p = cmd + 16;
         char *vk = strstr(p, "VALUES");
-        if (!vk || vk == p) {
-            return reply(cfd, "ERR Синтаксис INSERTBACK");
+        char target[NAME_SIZE];
+        if (take_dbname(p, vk, target, sizeof(target)) != 0) return send_msg(cfd, "ERR Синтаксис INSERTBACK");
+        if (strcmp(target, db->name) != 0) return send_msg(cfd, "ERR Неверная БД");
+
+        char norm[LINE_SIZE];
+        char *tail = NULL;
+        if (parse_vals(vk + 6, norm, sizeof(norm), &tail) != 0 || *delete_space(tail) != '\0') {
+            return send_msg(cfd, "ERR VALUES");
         }
 
-        char target[NAME_SZ];
-        size_t nlen = (size_t)(vk - p);
-        if (nlen >= NAME_SZ) {
-            return reply(cfd, "ERR Длинное имя");
-        }
-        memcpy(target, p, nlen);
-        target[nlen] = '\0';
+        long key;
+        if (append_rec(db, norm, &key) != 0) return send_msg(cfd, "ERR Запись");
 
-        if (strcmp(trim_ws(target), db->name) != 0) {
-            return reply(cfd, "ERR Неверная БД");
-        }
-
-        char norm[LINE_SZ];
-        char *tail;
-        if (parse_vals(vk + 6, norm, sizeof(norm), &tail) != 0 || *trim_ws(tail)) {
-            return reply(cfd, "ERR VALUES");
-        }
-
-        long k;
-        if (append_rec(db, norm, &k) != 0) {
-            return reply(cfd, "ERR Запись");
-        }
-
-        snprintf(ok, sizeof(ok), "OK INSERTED key=%ld", k);
-        return reply(cfd, ok);
+        snprintf(ok, sizeof(ok), "OK INSERTED key=%ld", key);
+        return send_msg(cfd, ok);
     }
 
     if (strncmp(cmd, "INSERT INTO ", 12) == 0) {
-        char *p = skip_ws(cmd + 12);
+        char *p = cmd + 12;
         char *vk = strstr(p, "VALUES");
-        if (!vk || vk == p) {
-            return reply(cfd, "ERR Синтаксис INSERT");
-        }
+        char target[NAME_SIZE];
+        if (take_dbname(p, vk, target, sizeof(target)) != 0) return send_msg(cfd, "ERR Синтаксис INSERT");
+        if (strcmp(target, db->name) != 0) return send_msg(cfd, "ERR Неверная БД");
 
-        char target[NAME_SZ];
-        size_t nlen = (size_t)(vk - p);
-        if (nlen >= NAME_SZ) {
-            return reply(cfd, "ERR Длинное имя");
-        }
-        memcpy(target, p, nlen);
-        target[nlen] = '\0';
+        char norm[LINE_SIZE];
+        char *tail = NULL;
+        if (parse_vals(vk + 6, norm, sizeof(norm), &tail) != 0) return send_msg(cfd, "ERR VALUES");
 
-        if (strcmp(trim_ws(target), db->name) != 0) {
-            return reply(cfd, "ERR Неверная БД");
-        }
-
-        char norm[LINE_SZ];
-        char *tail;
-        if (parse_vals(vk + 6, norm, sizeof(norm), &tail) != 0) {
-            return reply(cfd, "ERR VALUES");
-        }
-
-        tail = skip_ws(tail);
+        tail = delete_space(tail);
         long pos;
-        if (strncmp(tail, "ON", 2) != 0 || parse_pos_long(tail + 2, &pos) != 0) {
-            return reply(cfd, "ERR ON <pos>");
+        if (strncmp(tail, "ON", 2) != 0 || integer_or_not(tail + 2, &pos) != 0) {
+            return send_msg(cfd, "ERR ON <pos>");
         }
 
-        long dk;
-        while ((long)db->count < pos - 1) {
-            if (append_rec(db, "", &dk) != 0) {
-                return reply(cfd, "ERR Расширение");
-            }
+        long dummy;
+        while ((long)db->count_d < pos - 1) {
+            if (append_rec(db, "", &dummy) != 0) return send_msg(cfd, "ERR Расширение");
         }
 
-        Entry *e = idx_find(db, pos);
-        if (!e) {
-            if (append_rec(db, norm, &dk) != 0) {
-                return reply(cfd, "ERR Вставка");
-            }
+        StruIndex *r = find_rec(db, pos);
+        if (!r) {
+            if (append_rec(db, norm, &dummy) != 0) return send_msg(cfd, "ERR Вставка");
         } else {
-            char old[LINE_SZ];
-            if (read_line_at(db->fd, e->offset, old, sizeof(old)) != 0) {
-                return reply(cfd, "ERR Чтение");
-            }
-            size_t nl = strlen(norm);
-            size_t ol = strlen(old);
-            if (nl <= ol) {
-                char pad[LINE_SZ];
-                memcpy(pad, norm, nl);
-                for (size_t i = nl; i < ol; i++) {
-                    pad[i] = ' ';
-                }
-                pad[ol] = '\n';
-                if (lseek(db->fd, e->offset, SEEK_SET) < 0 ||
-                    write_all(db->fd, pad, ol + 1) != 0 ||
-                    idx_set(db, pos, e->offset, 1) != 0 ||
-                    save_file(db) != 0) {
-                    return reply(cfd, "ERR Перезапись");
+            char old[LINE_SIZE];
+            if (read_line_at(db->fd, r->off, old, sizeof(old)) != 0) return send_msg(cfd, "ERR Чтение");
+
+            size_t nlen = strlen(norm);
+            size_t olen = strlen(old);
+            if (nlen <= olen) {
+                char pad[LINE_SIZE];
+                memcpy(pad, norm, nlen);
+                memset(pad + nlen, ' ', olen - nlen);
+                pad[olen] = '\n';
+
+                if (lseek(db->fd, r->off, SEEK_SET) < 0 ||
+                    write_all(db->fd, pad, olen + 1) != 0 ||
+                    set_rec(db, pos, r->off, 1) != 0 ||
+                    sync_file(db) != 0) {
+                    return send_msg(cfd, "ERR Перезапись");
                 }
             } else {
                 off_t end = lseek(db->fd, 0, SEEK_END);
-                char b[LINE_SZ];
-                int n = snprintf(b, sizeof(b), "%s\n", norm);
+                char line[LINE_SIZE];
+                int n = snprintf(line, sizeof(line), "%s\n", norm);
                 if (end < 0 || n < 0 ||
-                    write_all(db->fd, b, (size_t)n) != 0 ||
-                    idx_set(db, pos, end, 1) != 0 ||
-                    save_file(db) != 0) {
-                    return reply(cfd, "ERR Перенос");
+                    write_all(db->fd, line, (size_t)n) != 0 ||
+                    set_rec(db, pos, end, 1) != 0 ||
+                    sync_file(db) != 0) {
+                    return send_msg(cfd, "ERR Перенос");
                 }
             }
         }
 
         snprintf(ok, sizeof(ok), "OK INSERTED key=%ld", pos);
-        return reply(cfd, ok);
+        return send_msg(cfd, ok);
     }
 
     if (strncmp(cmd, "DELETE FROM ", 12) == 0) {
-        char *p = skip_ws(cmd + 12);
+        char *p = cmd + 12;
         char *nk = strstr(p, "NUMBER");
-        if (!nk || nk == p) {
-            return reply(cfd, "ERR Синтаксис DELETE");
+        char target[NAME_SIZE];
+        if (take_dbname(p, nk, target, sizeof(target)) != 0) return send_msg(cfd, "ERR Синтаксис DELETE");
+        if (strcmp(target, db->name) != 0) return send_msg(cfd, "ERR Неверная БД");
+
+        long key;
+        if (integer_or_not(nk + 6, &key) != 0) return send_msg(cfd, "ERR NUMBER");
+
+        StruIndex *r = find_rec(db, key);
+        char old[LINE_SIZE];
+        if (!r || !r->active || read_line_at(db->fd, r->off, old, sizeof(old)) != 0) {
+            return send_msg(cfd, "ERR Запись");
         }
 
-        char target[NAME_SZ];
-        size_t nlen = (size_t)(nk - p);
-        if (nlen >= NAME_SZ) {
-            return reply(cfd, "ERR Длинное имя");
-        }
-        memcpy(target, p, nlen);
-        target[nlen] = '\0';
+        size_t olen = strlen(old);
+        char blank[LINE_SIZE];
+        memset(blank, ' ', olen);
+        blank[olen] = '\n';
 
-        if (strcmp(trim_ws(target), db->name) != 0) {
-            return reply(cfd, "ERR Неверная БД");
-        }
-
-        long k;
-        if (parse_pos_long(nk + 6, &k) != 0) {
-            return reply(cfd, "ERR NUMBER");
+        if (lseek(db->fd, r->off, SEEK_SET) < 0 ||
+            write_all(db->fd, blank, olen + 1) != 0 ||
+            set_rec(db, key, r->off, 0) != 0 ||
+            sync_file(db) != 0) {
+            return send_msg(cfd, "ERR Удаление");
         }
 
-        Entry *e = idx_find(db, k);
-        char old[LINE_SZ];
-        if (!e || !e->active || read_line_at(db->fd, e->offset, old, sizeof(old)) != 0) {
-            return reply(cfd, "ERR Запись");
-        }
-
-        size_t ol = strlen(old);
-        char bl[LINE_SZ];
-        memset(bl, ' ', ol);
-        bl[ol] = '\n';
-
-        if (lseek(db->fd, e->offset, SEEK_SET) < 0 ||
-            write_all(db->fd, bl, ol + 1) != 0 ||
-            idx_set(db, k, e->offset, 0) != 0 ||
-            save_file(db) != 0) {
-            return reply(cfd, "ERR Удаление");
-        }
-
-        snprintf(ok, sizeof(ok), "OK DELETED key=%ld", k);
-        return reply(cfd, ok);
+        snprintf(ok, sizeof(ok), "OK DELETED key=%ld", key);
+        return send_msg(cfd, ok);
     }
 
-    return reply(cfd, "ERR Неизвестная команда");
+    return send_msg(cfd, "ERR Неизвестная команда");
 }
 
 int main(void) {
-    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) return 1;
+
     int opt = 1;
-    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     struct sockaddr_in addr = {
         .sin_family = AF_INET,
         .sin_addr.s_addr = htonl(INADDR_ANY),
-        .sin_port = htons(PORT)
+        .sin_port = htons(PORT),
     };
 
-    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sfd, 16) < 0) {
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(lfd, 16) < 0) {
+        close(lfd);
         return 1;
     }
 
-    printf("TCP DB server on port %d...\n", PORT);
-
+    printf("Server listening on %d\n", PORT);
     DB db = {.fd = -1};
 
-    while (1) {
-        int cfd = accept(sfd, NULL, NULL);
+    for (;;) {
+        int cfd = accept(lfd, NULL, NULL);
         if (cfd < 0) {
+            if (errno == EINTR) continue;
             continue;
         }
 
-        char buf[BUF_SZ];
+        char buf[BUF_SIZE];
         size_t used = 0;
 
         while (1) {
             ssize_t n = recv(cfd, buf + used, sizeof(buf) - 1 - used, 0);
-            if (n <= 0) {
-                break;
-            }
+            if (n <= 0) break;
 
             used += (size_t)n;
             buf[used] = '\0';
 
-            char *start = buf;
+            char *p = buf;
             char *nl;
-            while ((nl = strchr(start, '\n')) != NULL) {
+            while ((nl = strchr(p, '\n')) != NULL) {
                 *nl = '\0';
-                handle_cmd(&db, cfd, start);
-                start = nl + 1;
+                handle_cmd(&db, cfd, p);
+                p = nl + 1;
             }
 
-            size_t rem = (size_t)((buf + used) - start);
-            if (rem > 0) {
-                memmove(buf, start, rem);
-            }
+            size_t rem = (size_t)((buf + used) - p);
+            if (rem > 0) memmove(buf, p, rem);
             used = rem;
         }
 
