@@ -5,43 +5,65 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
 
+#define DEFAULT_HOST "127.0.0.1"
 #define DEFAULT_PORT 6767
-#define BUFFER_SIZE 2048
-#define TERMINATOR ".\n"   /* строка-терминатор конца ответа сервера */
+#define CMD_SIZE 1024        /* максимум команды (как на сервере) */
+#define RECV_SIZE 65536      /* буфер приёма, живёт между вызовами */
+#define END_MARKER "END"
 
-/* Надёжная отправка всех данных */
+/* Буфер приёма: остаток данных после END не теряется между командами */
+typedef struct {
+    char data[RECV_SIZE];
+    size_t len;
+} RecvBuf;
+
+/* Надёжная отправка всех данных (MSG_NOSIGNAL - без SIGPIPE при обрыве) */
 static int send_all(int sock, const char *buf, size_t len) {
     size_t total = 0;
     while (total < len) {
-        ssize_t n = send(sock, buf + total, len - total, 0);
+        ssize_t n = send(sock, buf + total, len - total, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
-        if (n == 0) return -1; /* соединение разорвано */
+        if (n == 0) return -1;
         total += (size_t)n;
     }
     return 0;
 }
 
-/*
- * Чтение ответа сервера до строки-терминатора ".\n".
- * Сервер (в исправленной версии) после каждого ответа шлёт ".\n".
- * Если сервер ещё не исправлен — клиент всё равно не зависнет:
- * он завершит чтение, как только получит строку, начинающуюся с "OK" или "ERR"
- * и заканчивающуюся '\n', и не начинающуюся с "OK LIST BEGIN".
- *
- * Возврат: 0 — ответ получен, -1 — ошибка/разрыв соединения.
- */
-static int receive_response(int sock) {
-    char buffer[BUFFER_SIZE];
-    char line[BUFFER_SIZE];
-    size_t line_len = 0;
-
+/* Достаёт одну строку из буфера. Если полной строки ещё нет - докачивает.
+   Возвращает 0 - строка получена, -1 - ошибка или соединение закрыто. */
+static int read_line(int sock, RecvBuf *rb, char *line, size_t line_size) {
     while (1) {
-        ssize_t n = recv(sock, buffer, sizeof(buffer) - 1, 0);
+        char *nl = memchr(rb->data, '\n', rb->len);
+
+        /* Строка без '\n', но буфер уже полон - отдаём как есть */
+        if (nl == NULL && rb->len == sizeof(rb->data)) {
+            nl = rb->data + rb->len - 1;
+        }
+
+        if (nl != NULL) {
+            size_t line_len = (size_t)(nl - rb->data);
+            size_t copy_len = line_len;
+
+            if (copy_len > 0 && rb->data[copy_len - 1] == '\r') copy_len--;
+            if (copy_len >= line_size) copy_len = line_size - 1;
+
+            memcpy(line, rb->data, copy_len);
+            line[copy_len] = '\0';
+
+            size_t consumed = line_len + 1;
+            if (consumed > rb->len) consumed = rb->len;
+            memmove(rb->data, rb->data + consumed, rb->len - consumed);
+            rb->len -= consumed;
+            return 0;
+        }
+
+        ssize_t n = recv(sock, rb->data + rb->len, sizeof(rb->data) - rb->len, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             perror("Ошибка при чтении ответа");
@@ -51,93 +73,89 @@ static int receive_response(int sock) {
             printf("\n[Сервер разорвал соединение]\n");
             return -1;
         }
-        buffer[n] = '\0';
-
-        /* Разбираем полученные данные построчно */
-        for (ssize_t i = 0; i < n; i++) {
-            char c = buffer[i];
-
-            if (c == '\n') {
-                /* Убираем возможный '\r' в конце строки */
-                if (line_len > 0 && line[line_len - 1] == '\r') {
-                    line_len--;
-                }
-                line[line_len] = '\0';
-
-                /* Проверяем терминатор */
-                if (line_len == 1 && line[0] == '.') {
-                    fflush(stdout);
-                    return 0;
-                }
-
-                /* Выводим строку */
-                printf("%s\n", line);
-                fflush(stdout);
-
-                /*
-                 * Резервная эвристика на случай, если сервер ещё не шлёт ".":
-                 * если это одиночный ответ OK/ERR (не BEGIN списка) — считаем ответ законченным.
-                 */
-                if (line_len >= 3 && strncmp(line, "OK ", 3) == 0 &&
-                    strncmp(line, "OK LIST BEGIN", 13) != 0) {
-                    return 0;
-                }
-                if (line_len >= 4 && strncmp(line, "ERR ", 4) == 0) {
-                    return 0;
-                }
-                if (line_len >= 12 && strncmp(line, "OK LIST END", 11) == 0) {
-                    return 0;
-                }
-
-                line_len = 0;
-            } else {
-                if (line_len + 1 < sizeof(line)) {
-                    line[line_len++] = c;
-                } else {
-                    /* Строка слишком длинная — сбрасываем, чтобы не зациклиться */
-                    line_len = 0;
-                }
-            }
-        }
+        rb->len += (size_t)n;
     }
 }
 
+/* Читает и печатает строки ответа до строки "END" */
+static int receive_response(int sock, RecvBuf *rb) {
+    char line[RECV_SIZE];
+
+    while (1) {
+        if (read_line(sock, rb, line, sizeof(line)) != 0) {
+            return -1;
+        }
+        if (strcmp(line, END_MARKER) == 0) {
+            fflush(stdout);
+            return 0;
+        }
+        printf("%s\n", line);
+    }
+}
+
+/* Подключение с поддержкой IP и имён хостов */
+static int connect_to(const char *host, int port) {
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    struct addrinfo hints, *res, *p;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    int rc = getaddrinfo(host, port_str, &hints, &res);
+    if (rc != 0) {
+        fprintf(stderr, "Неверный адрес сервера: %s\n", gai_strerror(rc));
+        return -1;
+    }
+
+    int sockfd = -1;
+    for (p = res; p != NULL; p = p->ai_next) {
+        sockfd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (sockfd < 0) continue;
+        if (connect(sockfd, p->ai_addr, p->ai_addrlen) == 0) break;
+        close(sockfd);
+        sockfd = -1;
+    }
+    freeaddrinfo(res);
+
+    if (sockfd < 0) {
+        perror("Ошибка подключения к серверу");
+    }
+    return sockfd;
+}
+
 int main(int argc, char *argv[]) {
-    int sockfd;
-    struct sockaddr_in serv_addr;
-    char input_cmd[BUFFER_SIZE];
-    const char *host = "172.19.122.231";
+    const char *host = DEFAULT_HOST;
     int port = DEFAULT_PORT;
 
     if (argc > 1) host = argv[1];
-    if (argc > 2) port = atoi(argv[2]);
+    if (argc > 2) {
+        port = atoi(argv[2]);
+        if (port <= 0 || port > 65535) {
+            fprintf(stderr, "Неверный порт: %s\n", argv[2]);
+            return EXIT_FAILURE;
+        }
+    }
 
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    int sockfd = connect_to(host, port);
     if (sockfd < 0) {
-        perror("Ошибка создания сокета");
-        exit(EXIT_FAILURE);
+        return EXIT_FAILURE;
     }
 
-    memset(&serv_addr, 0, sizeof(serv_addr));
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_port = htons(port);
-
-    if (inet_pton(AF_INET, host, &serv_addr.sin_addr) <= 0) {
-        perror("Неверный адрес сервера");
+    RecvBuf *rb = calloc(1, sizeof(RecvBuf));
+    if (rb == NULL) {
+        fprintf(stderr, "Не хватает памяти\n");
         close(sockfd);
-        exit(EXIT_FAILURE);
-    }
-
-    if (connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
-        perror("Ошибка подключения к серверу");
-        close(sockfd);
-        exit(EXIT_FAILURE);
+        return EXIT_FAILURE;
     }
 
     printf("Подключено к серверу %s:%d\n", host, port);
     printf("Введите команды (например: CREATE DB test, OPEN test,\n");
     printf("  INSERTBACK INTO test VALUES (hello;world), SELECT *, SELECT 1).\n");
     printf("Для выхода введите 'exit' или 'quit'.\n");
+
+    char input_cmd[CMD_SIZE];
 
     while (1) {
         printf("> ");
@@ -148,37 +166,42 @@ int main(int argc, char *argv[]) {
         }
 
         size_t len = strlen(input_cmd);
-        if (len > 0 && input_cmd[len - 1] == '\n') {
-            input_cmd[len - 1] = '\0';
+
+        /* Строка не влезла в буфер: вычитываем остаток и отклоняем команду */
+        if (len > 0 && input_cmd[len - 1] != '\n' && !feof(stdin)) {
+            int ch;
+            while ((ch = getchar()) != '\n' && ch != EOF) { }
+            printf("Ошибка: команда слишком длинная (максимум %d символов)\n",
+                   CMD_SIZE - 2);
+            continue;
+        }
+
+        /* Убираем '\n' и '\r' в конце */
+        while (len > 0 && (input_cmd[len - 1] == '\n' || input_cmd[len - 1] == '\r')) {
+            input_cmd[--len] = '\0';
         }
 
         if (strcmp(input_cmd, "exit") == 0 || strcmp(input_cmd, "quit") == 0) {
             break;
         }
 
-        if (strlen(input_cmd) == 0) {
+        if (len == 0) {
             continue;
         }
 
-        /* Отправляем команду с '\n' — сервер ждёт завершения строки */
-        char cmd_with_newline[BUFFER_SIZE + 2];
-        int wn = snprintf(cmd_with_newline, sizeof(cmd_with_newline),
-                          "%s\n", input_cmd);
-        if (wn < 0 || (size_t)wn >= sizeof(cmd_with_newline)) {
-            printf("ERR Команда слишком длинная\n");
-            continue;
-        }
-
-        if (send_all(sockfd, cmd_with_newline, (size_t)wn) != 0) {
+        /* Отправляем команду с '\n' одним вызовом */
+        input_cmd[len] = '\n';
+        if (send_all(sockfd, input_cmd, len + 1) != 0) {
             perror("Ошибка отправки команды");
             break;
         }
 
-        if (receive_response(sockfd) != 0) {
+        if (receive_response(sockfd, rb) != 0) {
             break; /* соединение разорвано */
         }
     }
 
+    free(rb);
     close(sockfd);
     printf("Соединение закрыто.\n");
     return 0;
