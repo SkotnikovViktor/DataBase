@@ -241,6 +241,13 @@ int check_command(int client_ds, char *cmd, int *db_ds, char *db_name){
 
     if (strncmp(cmd, "CREATE DB ", 10) == 0){
         char *name = cmd + 10;
+
+        if (check_name(name) == 0){ // проверка имени
+            send_back(client_ds, "Ошибка - в имени файла имеется недопустимый символ");
+            return 1;
+        }
+
+
         *db_ds = open_file(name, 1);
 
         if (*db_ds >= 0){
@@ -255,7 +262,14 @@ int check_command(int client_ds, char *cmd, int *db_ds, char *db_name){
 
     else if (strncmp(cmd, "OPEN ", 5) == 0){
         char *name = cmd + 5;
+
+        if (check_name(name) == 0){
+            send_back(client_ds, "Ошибка - в имени файла имеется недопустимый символ");
+            return 1;
+        }
+
         *db_ds = open_file(name, 0);
+
         if (*db_ds >= 0){
             strcpy(db_name, name);
             send_back(client_ds ,"Успешно! База открыта");
