@@ -428,6 +428,7 @@ int check_command(int client_ds, char *cmd, int *db_ds, char *db_name){
 
     else{
         send_back(client_ds, "Ошибка - команда не найдена");
+        return 1;
     }
 
     return 1;
