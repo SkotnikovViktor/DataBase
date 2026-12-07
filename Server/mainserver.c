@@ -57,7 +57,7 @@ int open_file(const char *name, int create){
 }
 
 
-int count_text_in_base(int ds){ // Сколько записей в базе, передаём файловый дисриптор
+long long count_text_in_base(int ds){ // Сколько записей в базе, передаём файловый дисриптор
     struct stat st;
     int result = fstat(ds, &st); // получаем информацию о файле
     
@@ -302,8 +302,9 @@ int check_command(int client_ds, char *cmd, int *db_ds, char *db_name){
             char text_buffer[SIZE_ZAPISI];
             if (read_on_nomer(*db_ds, i, text_buffer, sizeof(text_buffer)) == 1){
                 if (strlen(text_buffer) > 0){
-                    strncat(out_buffer, text_buffer, sizeof(out_buffer) - strlen(out_buffer) - 2);
-                    strncat(out_buffer, "\n", sizeof(out_buffer) - strlen(out_buffer) - 1);
+                    char line[LEN_FILE_NAME + 32];
+                    snprintf(line, sizeof(line), "%d: %s\n", i, text_buffer);
+                    strncat(out_buffer, line, sizeof(out_buffer) - strlen(out_buffer) - 1);
                 }
             }
         }
