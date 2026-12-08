@@ -125,7 +125,7 @@ int read_on_nomer(int ds, int nomer, char *buf, size_t bufsize){
             }
         }
 
-        if (read_info == 0){ // Конец файла
+        if (read_info == 0){ // Конец файла ПОДУМАТЬ!!!
             return -1;
         }
         got += (size_t)read_info;
@@ -281,8 +281,8 @@ int check_command(int client_ds, char *cmd, int *db_ds, char *db_name){
         }
     }
 
-    else if (strncmp(cmd, "OPEN ", 5) == 0){
-        char *name = cmd + 5;
+    else if (strncmp(cmd, "OPEN DB ", 8) == 0){
+        char *name = cmd + 8;
 
         if (check_name(name) == 0){
             send_back(client_ds, "Ошибка - в имени файла имеется недопустимый символ");
