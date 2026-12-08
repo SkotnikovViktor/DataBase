@@ -16,12 +16,33 @@
 #define PORT 6767
 
 
-int check_name(const char *name){ // Функция проверка имени
+int check_name(char *name){ // Функция проверка имени
     
 
     if (name == NULL || strlen(name) >= LEN_FILE_NAME || strlen(name) == 0){
         return 0;
     }
+
+
+    size_t len = strlen(name);
+    
+    char *start = name;
+    while (isspace((unsigned char)*start)){
+        start++;
+    } if (*start == '\0'){
+        return 0;
+    }
+
+    char *end = name + len - 1;
+    while (end > name && isspace((unsigned char)*end)){
+        end--;
+    }
+
+
+    size_t new_len = end - start + 1;
+    memmove(name, start, new_len);
+    name[new_len] = '\0';
+
 
 
     for(int i = 0; i < strlen(name); i++){
@@ -425,6 +446,21 @@ int check_command(int client_ds, char *cmd, int *db_ds, char *db_name){
             send_back(client_ds, "Ошибка - ошибка синтаксиса delete");
         }
     
+    }
+
+    else if (strncmp(cmd, "CLOSE DB", 8) == 0){
+        if (*db_ds < 0){
+            send_back(client_ds, "Ошибка - база не открыта!");
+            return 1;
+        }
+
+        else{
+            *db_ds = -1; // Закрываем файловый дескриптор
+            send_back(client_ds, "Успешно - база данных закрыта");
+            return 1;
+        }
+
+        
     }
 
     else{
