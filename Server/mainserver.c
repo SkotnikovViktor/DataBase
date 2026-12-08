@@ -449,14 +449,23 @@ int check_command(int client_ds, char *cmd, int *db_ds, char *db_name){
     }
 
     else if (strncmp(cmd, "CLOSE DB", 8) == 0){
+
+
         if (*db_ds < 0){
-            send_back(client_ds, "Ошибка - база не открыта!");
+            send_back(client_ds, "Ошибка - база не открыта");
+            return 1;
+        }
+
+        int cl = close(*db_ds);
+        
+        if (cl == 0){
+            *db_ds = -1; // сбрасываем для программы
+            send_back(client_ds, "Успешно - база данных закрыта");
             return 1;
         }
 
         else{
-            *db_ds = -1; // Закрываем файловый дескриптор
-            send_back(client_ds, "Успешно - база данных закрыта");
+            send_back(client_ds, "Ошибка - база данных не было закрыта");
             return 1;
         }
 
